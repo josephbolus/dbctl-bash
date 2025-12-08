@@ -1,0 +1,21 @@
+# Test output files
+*.log
+
+# Test artifacts in /tmp
+# (These are outside the repo but documented here)
+# /tmp/dbctl_test_backups/
+# /tmp/dbctl_test_logs/
+# /tmp/dbctl_test_config/
+# /tmp/sakila-*.sql
+# /tmp/dbctl_test_*.txt
+# /tmp/dbctrl_*
+
+# Editor files
+*.swp
+*.swo
+*~
+.DS_Store
+
+# IDE files
+.vscode/
+.idea/

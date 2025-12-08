@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+# dbctrl.sh - MySQL Shell dump wrapper (Defaults w/ Env Vars)
+# Creds: --login-path default; fallback .my.cnf.
+# Config: Env vars or optional -f file; defaults built-in.
+# Notify: Slack on failures.
+# Usage: ENV=prod ./dbctrl.sh dump [-vv] [--dry-run] [-h]
+# Tip: export ENV=prod CRED_LOGIN_PATH=client_prod ...
+# Version: 2.0.0 | Lines: 320
+
+set -euo pipefail
+shopt -s nullglob
+
+VERSION="2.0.0"
+DEFAULT_LOG_DIR="/var/log/dbctrl"
+
+# Globals (set later)
+LOG_FILE=""
+VERBOSE_LEVEL=0
+SECONDS=0
+TMP_DIR=""
+MODE=""
+ENV="test"
+ARCHIVE=""
+TARGET_CRED=""
+DOCKER_IMAGE=""
+BINLOG_DIR=""
+STOP_TIME=""
+DRY_RUN=false
+
+# Log wrappers
+log() {
+    local level="$1" tag="${2:-}" msg="${3:-}"
+    local ts="[$(date '+%Y-%m-%d %H:%M:%S')]"
+    local line
+    if [[ -n "$tag" ]]; then
+        line="${ts} [${level}] [${tag}] ${msg}"
+    else
+        line="${ts} [${level}] ${msg}"
+    fi
+    echo "$line"
+    if [[ -n "$LOG_FILE" ]]; then
+        echo "$line" >> "$LOG_FILE" 2>/dev/null || true
+    fi
+}
+info() { log INFO "" "$1" ; }
+info_tag() { log INFO "$1" "$2" ; }
+error() { notify_failure "$1" ; log ERROR "" "$1" ; exit 1; }
+ok_tag() { log INFO "ok" "$1" ; }
+debug() { (( VERBOSE_LEVEL >= 1 )) && log INFO "debug" "$1" || true ; }
+audit() { log INFO "audit" "$1" ; }
+
+# Startup/End
+log_startup() { info_tag "start" "dbctrl v${VERSION} running on host: $(hostname) | user: $(id -un) | pid: $$" ; }
+log_end() {
+    local status="$?"
+    info_tag "end" "dbctrl completed in ${SECONDS}s, exit: ${status}"
+    [[ $status -ne 0 ]] && error "Unexpected failure (status $status)"
+    return $status
+}
+trap 'log_end; rm -rf "$TMP_DIR" || true' EXIT INT TERM
+
+# Source optional config
+source_config() {
+    local config_file="$1"
+    [[ -f "$config_file" ]] || { error "Config not found: $config_file"; exit 1; }
+    # shellcheck source=/dev/null
+    source "$config_file"
+}
+
+# Set defaults (required with errors, optional with defaults)
+set_defaults() {
+    # Required
+    : "${CRED_TYPE:?CRED_TYPE missing (loginpath or cnf)}"
+    CRED_LOGIN_PATH="${CRED_LOGIN_PATH:-}"
+    # Optional with defaults
+    STORAGE_PATH="${STORAGE_PATH:-/backups/mysql/$ENV}"
+    RETENTION_DAYS="${RETENTION_DAYS:-14}"
+    COMPRESSION_ALGO="${COMPRESSION_ALGO:-zstd}"
+    COMPRESSION_LEVEL="${COMPRESSION_LEVEL:-3}"
+    UNIQUE="${UNIQUE:-true}"
+    UNIQUE_PREFIX="${UNIQUE_PREFIX:-$ENV}"
+    BINLOG_DIR="${BINLOG_DIR:-/var/lib/mysql-binlogs}"
+    DOCKER_IMAGE="${DOCKER_IMAGE:-mysql:8.0.41}"
+    THREADS="${THREADS:-4}"
+    WAIT_TIMEOUT="${WAIT_TIMEOUT:-0}"
+    DRY_RUN="${DRY_RUN:-false}"
+    SLACK_WEBHOOK="${SLACK_WEBHOOK:-}"
+    LOG_DIR="${LOG_DIR:-$DEFAULT_LOG_DIR}"
+    LOG_ENABLED="${LOG_ENABLED:-true}"
+    debug "Defaults set for ENV=$ENV"
+}
+
+# Validate inputs
+validate_inputs() {
+    [[ -n "$ENV" ]] || error "ENV missing (e.g., prod)"
+    case "$MODE" in
+        validate|pitr) [[ -f "$ARCHIVE" ]] || error "Archive missing: $ARCHIVE" ;;
+        pitr) [[ -d "$BINLOG_DIR" ]] || error "Binlog dir missing" ;;
+    esac
+    debug "Inputs OK"
+}
+
+# Build conn arg
+build_conn_arg() {
+    case "${CRED_TYPE}" in
+        loginpath) [[ -n "$CRED_LOGIN_PATH" ]] || error "CRED_LOGIN_PATH required for loginpath" ; echo "--login-path=${CRED_LOGIN_PATH}" ;;
+        cnf) [[ -r "${CRED_MY_CNF:-}" ]] && echo "--defaults-file=${CRED_MY_CNF}" || error ".my.cnf missing" ;;
+        *) error "Bad CRED_TYPE: $CRED_TYPE (loginpath/cnf)" ;;
+    esac
+}
+
+# Preflight
+preflight() {
+    local conn_arg=$(build_conn_arg)
+    [[ "$CRED_TYPE" == "loginpath" && ! -r ~/.mylogin.cnf ]] && error "No ~/.mylogin.cnf (run mysql_config_editor)"
+    for tool in mysqlsh tar zstd jq; do command -v "$tool" >/dev/null || error "Missing: $tool"; done
+    ok_tag "preflight-check: prerequisites: ✓"
+    mysqlsh $conn_arg --sql -e 'SELECT 1' >/dev/null || error "DB conn failed"
+    ok_tag "preflight-check: db_connection: ✓"
+
+    # Grants
+    local grants grants_req
+    grants=$(mysqlsh $conn_arg --sql -e 'SHOW GRANTS' 2>/dev/null | tail -1 | tr ',' '\n' | tr -d '();' | tr '[:upper:]' '[:lower:]')
+    case "$MODE" in
+        dump) grants_req=(select "lock tables" reload "show databases") ;;
+        restore|pitr) grants_req=(select "lock tables" create insert drop alter) ;;
+        *) return ;;
+    esac
+    for g in "${grants_req[@]}"; do
+        echo "$grants" | grep -qw "$g" || error "Missing grant: $g (for $MODE)"
+    done
+    ok_tag "preflight-check: usr_grant_chk: ✓"
+}
+
+# Exec cmd
+exec_cmd() {
+    local -n cmd_ref="$1"
+    local label="${2:-}"
+    [[ -n "$label" ]] && debug "[$label]: ${cmd_ref[*]}"
+    if [[ "${DRY_RUN}" == "true" ]]; then
+        debug "[dry-run]: ${cmd_ref[*]}" -v
+        return 0
+    fi
+    (( VERBOSE_LEVEL >= 2 )) && echo "+ ${cmd_ref[*]}"
+    "${cmd_ref[@]}"
+    [[ $? -eq 0 ]]
+}
+
+# Archive
+archive_create() {
+    local src="$1" dest="$2" algo="${3:-zstd}" level="${4:-3}"
+    case "$algo" in zstd) tar -cf - -C "$src" . | zstd -"$level" -q > "$dest" ;; gzip) tar -czf "$dest" -C "$src" . ;; none) tar -cf "$dest" -C "$src" . ;; esac || error "Archive failed"
+    info_tag "archive" "wrote → $dest"
+}
+
+archive_extract() {
+    local arch="$1" dest="$2"
+    debug "Extract $arch → $dest"
+    mkdir -p "$dest"
+    local suffix="${arch##*.}"
+    case "$suffix" in zst|zstd) zstd -d < "$arch" | tar -xf - -C "$dest" ;; gz) tar -xzf "$arch" -C "$dest" ;; tar) tar -xf "$arch" -C "$dest" ;; *) error "Format: $arch" ;; esac || error "Extract failed"
+}
+
+# Utils
+sha256_file() { sha256sum "$1" | cut -d' ' -f1 ; }
+retention_apply() {
+    local path="$1" pattern="$2" days="${3:-7}"
+    find "$path" -maxdepth 1 -name "${pattern}-*.tar*" -mtime +"$days" -delete -print 2>/dev/null | while read -r f; do
+        local -i days_old=$(( ($(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0)) / 86400 ))
+        info_tag "retention" "pruned $f ($days_old days old)"
+    done
+}
+
+# local_infile
+set_local_infile() {
+    local login_path="$1" enabled="$2" is_docker="${3:-false}" port="${4:-}"
+    local state=$([[ "$enabled" == "true" ]] && echo ON || echo OFF)
+    local cmd=(mysql)
+    if [[ "$is_docker" == "true" ]]; then
+        if [[ -n "$login_path" ]] && mysql_config_editor print --login-path="$login_path" &>/dev/null; then
+            cmd=(mysql --login-path="$login_path" -e "SET GLOBAL local_infile=$state;")
+        else
+            cmd=(mysql -h127.0.0.1 -P"$port" -uroot -pvalidation -e "SET GLOBAL local_infile=$state;")
+        fi
+    else
+        cmd=(mysqlsh $(build_conn_arg) --sql -e "SET GLOBAL local_infile=$state;")
+    fi
+    exec_cmd cmd "local_infile" || error "local_infile $state failed"
+}
+
+# Metadata
+parse_metadata() {
+    local dir="$1" key="$2"
+    jq -r ".\"$key\"" "$dir/@.json" 2>/dev/null || error "No $key in metadata"
+}
+
+# JS dump
+build_js_dump() {
+    local type="$1" schemas="$2" tables="$3" tmp="$4" opts="${5:-}"
+    local opts_json="{\"threads\":${THREADS:-4},\"consistent\":true,\"showProgress\":true,\"compression\":\"none\",\"checksum\":true$( [[ -n "$opts" ]] && echo ,$opts )}"
+    [[ "$DRY_RUN" == "true" ]] && opts_json+=",\"dryRun\":true"
+    case "$type" in
+        instance) echo "util.dumpInstance(\"$tmp\", $opts_json)" ;;
+        schema) local sch_list=$(echo $schemas | sed 's/ /","/g' | sed 's/^/"/;s/$/"/'); echo "util.dumpSchemas([$sch_list], \"$tmp\", $opts_json)" ;;
+        table)
+            local schema="${tables%%.*}"
+            local tbls=$(echo "$tables" | tr ' ' '\n' | cut -d. -f2 | tr '\n' ' ' | sed 's/ /","/g' | sed 's/^/"/;s/$/"/;s/,""$//')
+            echo "util.dumpTables(\"$schema\", [$tbls], \"$tmp\", $opts_json)"
+            ;;
+    esac
+}
+
+# Notify failure
+notify_failure() {
+    local msg="$1"
+    local fail_msg="dbctrl ❌\nMode: ${MODE:-unknown} | Env: ${ENV:-unknown} | Time: $(date)\nError: $msg"
+    notify_slack "${SLACK_WEBHOOK:-}" "$fail_msg"
+}
+
+notify_slack() {
+    local webhook="$1" msg="$2"
+    [[ -z "${webhook:-}" || "$webhook" =~ ^\$ ]] && return
+    curl -s -X POST -H "Content-Type: application/json" -d "{\"text\":\"$msg\"}" "$webhook" >/dev/null || :
+}
+
+# Modes
+dump() {
+    local type="${DUMP_TYPE:-schema}" schemas="${SCHEMAS:-}" tables="${TABLES:-}"
+    MODE="dump $ENV"
+    ! [[ "$DRY_RUN" == "true" ]] && preflight
+    local start_t=$SECONDS tmp_dir=$(mktemp -d /tmp/dbctrl_dump_XXXXXX)
+    TMP_DIR="$tmp_dir"
+    local js=$(build_js_dump "$type" "$schemas" "$tables" "$tmp_dir" "${OPTIONS:-}")
+    local cmd=(mysqlsh $(build_conn_arg) --js -e "$js")
+    if [[ "$DRY_RUN" == "true" ]]; then
+        exec_cmd cmd "dump"
+        return
+    fi
+    info_tag "job" "$ENV-dump: starting dump (driver=mysqlsh)"
+    exec_cmd cmd "dump" || error "Dump execution failed"
+    local dump_t=$(( SECONDS - start_t ))
+    local dump_size_h=$(du -sh "$tmp_dir" | cut -f1)
+    info "dump complete! - before compression: $dump_size_h in ${dump_t}s"
+
+    local ts=$([[ "$UNIQUE" == "true" ]] && date '+%Y%m%d-%H%M%S' || echo "")
+    local ext=".tar"
+    case "$COMPRESSION_ALGO" in zstd) ext+=".zst" ;; gzip) ext+=".gz" ;; esac
+    local dest="$STORAGE_PATH/${UNIQUE_PREFIX}${ts:+-${ts}}$ext"
+    mkdir -p "${dest%/*}"
+    archive_create "$tmp_dir" "$dest" "$COMPRESSION_ALGO" "$COMPRESSION_LEVEL"
+    local sha=$(sha256_file "$dest")
+    info_tag "integrity" "SHA256: $sha"
+    ok_tag "$ENV-dump: wrote 1 file(s)"
+    ok_tag "$ENV-dump: elapsed ${dump_t}s, raw dump size $dump_size_h"
+    local dest_size=$(du -sh "$dest" | cut -f1)
+    ok_tag "$ENV-dump: destinations:"
+    info "  - $dest: $dest_size (compressed)"
+
+    retention_apply "$STORAGE_PATH" "$UNIQUE_PREFIX" "$RETENTION_DAYS"
+    audit "{\"event\":\"backup_success\",\"env\":\"$ENV\",\"file\":\"$dest\",\"sha256\":\"$sha\",\"duration\":$SECONDS}"
+}
+
+restore_standard() {
+    local arch="$1"
+    MODE="restore $arch to $ENV"
+    local tmp_dir=$(mktemp -d /tmp/dbctrl_restore_XXXXXX)
+    TMP_DIR="$tmp_dir"
+    ! [[ "$DRY_RUN" == "true" ]] && preflight || true
+    info_tag "job" "$ENV-restore: starting restore (driver=mysqlsh)"
+    archive_extract "$arch" "$tmp_dir" || error "Extract failed"
+    ! [[ "$DRY_RUN" == "true" ]] && set_local_infile "" "true" || true
+    local js="util.loadDump(\"$tmp_dir\", {\"waitDumpTimeout\":$WAIT_TIMEOUT})"
+    local cmd=(mysqlsh $(build_conn_arg) --js -e "$js")
+    exec_cmd cmd "restore" || error "Restore failed"
+    ok_tag "$ENV-restore: completed successfully"
+    ! [[ "$DRY_RUN" == "true" ]] && set_local_infile "" "false" || true
+}
+
+validate() {
+    local arch="$1" image="${2:-$DOCKER_IMAGE}"
+    MODE="validate $arch"
+    local port=$((33000 + RANDOM % 1000)) cont="val_$(od -An -N4 -tu4 /dev/urandom | tr -d ' \n')"
+    local login_path="dbctl_validate_${cont}"
+    info_tag "job" "validate: starting validation in ephemeral container ($image)"
+    if [[ "$DRY_RUN" == "true" ]]; then return ; fi
+    local cmd=(docker run -d --rm --name "$cont" -e MYSQL_ROOT_PASSWORD=validation -p "${port}:3306" "$image")
+    exec_cmd cmd "docker" || error "Docker start failed"
+    local cont_id=$(docker ps -q -f name=^"$cont"$)
+    info "waiting for MySQL to be ready..."
+    timeout 60 bash -c "until mysqladmin ping -h127.0.0.1 -P$port -uroot -pvalidation --silent 2>/dev/null; do sleep 1; done" || error "MySQL timeout"
+    # Create temporary login path for validate container
+    mysql_config_editor remove --login-path="$login_path" 2>/dev/null || true
+    if command -v expect &>/dev/null; then
+        expect << EOF >/dev/null 2>&1
+spawn mysql_config_editor set --login-path=$login_path --host=127.0.0.1 --port=$port --user=root --password
+expect "Enter password:"
+send "validation\r"
+expect eof
+EOF
+    fi
+    set_local_infile "$login_path" "true" "true" "$port"
+    local tmp_dir=$(mktemp -d /tmp/dbctrl_validate_XXXXXX)
+    TMP_DIR="$tmp_dir"
+    archive_extract "$arch" "$tmp_dir" || error "Extract failed"
+    local js="util.loadDump(\"$tmp_dir\", {\"waitDumpTimeout\":$WAIT_TIMEOUT})"
+    local cmd=(mysqlsh --login-path="$login_path" --js -e "$js")
+    exec_cmd cmd "validate" || { audit "{\"event\":\"validation_failure\",\"file\":\"${arch##*/}\",\"status\":\"invalid\"}" ; error "Validate failed" ; }
+    ok_tag "validate: completed successfully"
+    set_local_infile "$login_path" "false" "true" "$port"
+    # Cleanup temporary login path
+    mysql_config_editor remove --login-path="$login_path" 2>/dev/null || true
+    docker stop "$cont_id" >/dev/null || error "Docker stop failed"
+    audit "{\"event\":\"validation_success\",\"file\":\"${arch##*/}\",\"status\":\"valid\"}"
+}
+
+pitr() {
+    local arch="$1" stop="$2"
+    MODE="pitr $arch to $ENV"
+    local tmp_dir=$(mktemp -d /tmp/dbctrl_pitr_XXXXXX)
+    TMP_DIR="$tmp_dir"
+    ! [[ "$DRY_RUN" == "true" ]] && preflight || true
+    info "[1/3] base..." "pitr"
+    archive_extract "$arch" "$tmp_dir" || error "Extract failed"
+    ! [[ "$DRY_RUN" == "true" ]] && set_local_infile "" "true" || true
+    local js="util.loadDump(\"$tmp_dir\", {\"waitDumpTimeout\":$WAIT_TIMEOUT})"
+    local cmd=(mysqlsh $(build_conn_arg) --js -e "$js")
+    if [[ "$DRY_RUN" == "true" ]]; then debug "[dry] base: ${cmd[*]}" "pitr" ; else exec_cmd cmd "pitr" || error "Base restore failed" ; fi
+    info "base OK" "pitr"
+    info "[2/3] coords..." "pitr"
+    local binlog_file=$(parse_metadata "$tmp_dir" "binlogFile")
+    local binlog_pos=$(parse_metadata "$tmp_dir" "binlogPosition")
+    info "coords $binlog_file@$binlog_pos" "pitr"
+    info "[3/3] binlog..." "pitr"
+    local binlogs=($(ls -1v "$BINLOG_DIR"/"${binlog_file}"* 2>/dev/null || : ))
+    [[ ${#binlogs[@]} -eq 0 ]] && error "No binlogs"
+    local bin_cmd=(mysqlbinlog --read-from-remote-server=0 --start-position="$binlog_pos" --stop-datetime="$stop")
+    bin_cmd+=("${binlogs[@]}")
+    local full="${bin_cmd[*]} | mysql $(build_conn_arg)"
+    debug "cmd: $full" "pitr"
+    if [[ "$DRY_RUN" == "true" ]]; then info "[dry] replay" "pitr" ; else eval "$full" || error "Binlog replay failed" ; fi
+    ! [[ "$DRY_RUN" == "true" ]] && set_local_infile "" "false" || true
+    audit "{\"event\":\"pitr_success\",\"stop_time\":\"$stop\"}"
+}
+
+list_jobs() {
+    MODE="list"
+    info "No jobs dir; use ENV=prod for dumps etc."
+    return 0
+}
+
+# Help
+usage() {
+    cat << 'EOF'
+dbctrl — Secure MySQL backup tool
+===============================
+
+Usage: ENV=prod ./dbctrl.sh [OPTIONS] MODE [ARGS]
+
+Defaults: Env vars or -f file; required: CRED_TYPE, CRED_LOGIN_PATH, ENV.
+
+Modes:
+  dump                        # Dump for ENV (e.g., ENV=prod ./dbctrl.sh dump)
+  restore <file>              # Restore <file> for ENV
+  validate <file>             # Validate <file> in Docker
+  pitr <file> <stop-time>     # PITR <file> for ENV to <ISO8601>
+  list                        # List (shows env tip)
+
+Options:
+  -f, --config <path>         # Optional config file to source
+  -v, --verbose               # -v steps, -vv cmds
+  --dry-run                   # Simulate
+  -h, --help                  # This
+
+Env Vars (Required):
+  CRED_TYPE=loginpath         # or cnf
+  CRED_LOGIN_PATH=client_prod # for loginpath
+  ENV=prod                    # Env name (sets defaults)
+
+Optional Defaults:
+  STORAGE_PATH=/backups/mysql/$ENV
+  RETENTION_DAYS=14
+  COMPRESSION_ALGO=zstd
+  COMPRESSION_LEVEL=3
+  UNIQUE=true
+  UNIQUE_PREFIX=$ENV
+  BINLOG_DIR=/var/lib/mysql-binlogs
+  DOCKER_IMAGE=mysql:8.0
+  THREADS=4
+  WAIT_TIMEOUT=0
+  SLACK_WEBHOOK=...           # Failures only
+
+Examples:
+  ENV=prod CRED_LOGIN_PATH=client_prod ./dbctrl.sh dump
+  ENV=prod ./dbctrl.sh -f /etc/dbctrl/prod.conf restore /backups/prod.tar.zst
+  ENV=prod ./dbctrl.sh validate /backups/prod.tar.zst --dry-run -vv
+  ENV=prod ./dbctrl.sh pitr /backups/prod.tar.zst "2025-12-05 12:00:00"
+
+Troubleshoot: -vv for cmds; logs in $LOG_DIR.
+EOF
+    exit 0
+}
+
+# Main
+main() {
+    local config="config.env" arg
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f|--config) config="$2" ; shift 2 ;;
+            -v|--verbose) ((VERBOSE_LEVEL++)) || true ; shift ;;
+            -vv) VERBOSE_LEVEL=2 ; shift ;;
+            --dry-run) DRY_RUN=true ; shift ;;
+            -h|--help) usage ;;
+            dump) MODE="dump" ; shift ;;
+            restore) ARCHIVE="$2" ; MODE="restore" ; shift 2 ;;
+            validate) ARCHIVE="$2" ; MODE="validate" ; shift 2 ;;
+            pitr) ARCHIVE="$2" ; STOP_TIME="$3" ; MODE="pitr" ; shift 3 ;;
+            list) MODE="list" ; shift ;;
+            *) usage ;;
+        esac
+    done
+    [[ -f "$config" ]] && source_config "$config"
+    set_defaults
+    [[ "$LOG_ENABLED" != "true" ]] && exec 1>/dev/null
+    mkdir -p "$LOG_DIR"
+    LOG_FILE="$LOG_DIR/backup_$(date '+%Y-%m-%d_%H%M').log"
+    log_startup
+    validate_inputs
+    case "$MODE" in
+        dump) dump ;;
+        restore) restore_standard "$ARCHIVE" ;;
+        validate) validate "$ARCHIVE" "$DOCKER_IMAGE" ;;
+        pitr) pitr "$ARCHIVE" "$STOP_TIME" ;;
+        list) list_jobs ;;
+        *) usage ;;
+    esac
+    info_tag "log" "logfile: $LOG_FILE"
+}
+
+main "$@"

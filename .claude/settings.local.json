@@ -1,0 +1,30 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(mysqlsh:*)",
+      "Bash(apt-cache policy:*)",
+      "Bash(sudo dpkg-reconfigure:*)",
+      "Bash(wget:*)",
+      "WebSearch",
+      "Bash(curl:*)",
+      "Bash(sudo dpkg:*)",
+      "Bash(./test_dump.sh:*)",
+      "Bash(DUMP_TYPE=table TABLES=\"sakila.actor sakila.film\" UNIQUE_PREFIX=test_table bash:*)",
+      "Bash(./test_compression.sh:*)",
+      "Bash(DUMP_TYPE=schema SCHEMAS=sakila COMPRESSION_ALGO=zstd COMPRESSION_LEVEL=3 UNIQUE_PREFIX=test_zstd bash:*)",
+      "Bash(mysql_test:*)",
+      "Bash(mysql --login-path=dbctl_test:*)",
+      "Bash(./test_misc.sh:*)",
+      "Bash(DUMP_TYPE=schema SCHEMAS=sakila UNIQUE_PREFIX=test_version bash:*)",
+      "Bash(ENV=test DUMP_TYPE=schema SCHEMAS=sakila UNIQUE_PREFIX=test_version bash:*)",
+      "Bash(find:*)",
+      "Bash(DUMP_TYPE=schema SCHEMAS=sakila COMPRESSION_ALGO=none UNIQUE_PREFIX=test_nocomp bash:*)",
+      "Bash(DUMP_TYPE=schema SCHEMAS=sakila UNIQUE_PREFIX=test_log bash:*)",
+      "Bash(DUMP_TYPE=schema SCHEMAS=sakila UNIQUE_PREFIX=test_clean bash:*)",
+      "Bash(DUMP_TYPE=schema SCHEMAS=sakila UNIQUE_PREFIX=final_demo bash:*)",
+      "Bash(git add:*)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}
