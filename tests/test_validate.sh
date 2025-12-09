@@ -118,11 +118,38 @@ test_validate_invalid_archive() {
     return 0
 }
 
+# Test: Validate verifies integrity
+test_validate_verifies_integrity() {
+    info "Testing validate verifies backup integrity..."
+
+    local backup_file=$(cat /tmp/dbctl_test_dump_schema.txt)
+    if [[ ! -f "$backup_file" ]]; then
+        error "Backup file not found: $backup_file"
+        return 1
+    fi
+
+    # Ensure SHA256 file exists
+    local sha256_file="${backup_file}.sha256"
+    if [[ ! -f "$sha256_file" ]]; then
+        sha256sum "$backup_file" | cut -d' ' -f1 > "$sha256_file"
+    fi
+
+    local output_file="/tmp/dbctl_test_validate_integrity.log"
+    bash "$DBCTL_SCRIPT" -f "$TEST_CONFIG_FILE" validate "$backup_file" > "$output_file" 2>&1 || return 1
+
+    # Check that integrity was verified
+    assert_contains "$(cat "$output_file")" "SHA256 verified" "Should verify SHA256" || return 1
+
+    rm -f "$output_file"
+    return 0
+}
+
 # Run all validate tests
 run_test "Validate in ephemeral container" test_validate_basic
 run_test "Validate with verbose output" test_validate_verbose
 run_test "Validate creates audit log" test_validate_audit
 run_test "Validate invalid archive fails" test_validate_invalid_archive
+run_test "Validate verifies integrity" test_validate_verifies_integrity
 
 # Print summary and exit with appropriate code
 print_summary

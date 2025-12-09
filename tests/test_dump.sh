@@ -176,6 +176,41 @@ test_dump_no_unique() {
     return 0
 }
 
+# Test: Dump creates SHA256 sidecar file
+test_dump_creates_sha256() {
+    info "Testing dump creates SHA256 sidecar file..."
+
+    DUMP_TYPE=schema \
+    SCHEMAS=sakila \
+    UNIQUE_PREFIX=test_sha256 \
+    bash "$DBCTL_SCRIPT" -f "$TEST_CONFIG_FILE" dump >/dev/null 2>&1 || return 1
+
+    # Find the backup file (exclude .sha256 sidecar files)
+    local backup_file=$(find "$TEST_BACKUP_DIR" -name "test_sha256-*.tar.*" -type f -mmin -2 ! -name "*.sha256" | head -1)
+    assert_file_exists "$backup_file" "Backup should exist" || return 1
+
+    # Check SHA256 sidecar file exists
+    local sha256_file="${backup_file}.sha256"
+    assert_file_exists "$sha256_file" "SHA256 sidecar file should exist" || return 1
+
+    # Verify SHA256 file contains valid checksum (64 hex characters)
+    local sha256_content=$(cat "$sha256_file")
+    if [[ ! "$sha256_content" =~ ^[a-f0-9]{64}$ ]]; then
+        error "SHA256 file should contain 64 hex characters"
+        return 1
+    fi
+
+    # Verify the checksum is correct
+    local actual_sha=$(sha256sum "$backup_file" | cut -d' ' -f1)
+    if [[ "$sha256_content" != "$actual_sha" ]]; then
+        error "SHA256 mismatch: file says $sha256_content, actual is $actual_sha"
+        return 1
+    fi
+
+    success "SHA256 sidecar file is correct"
+    return 0
+}
+
 # Run all dump tests
 run_test "Schema dump" test_dump_schema
 run_test "Table dump" test_dump_table
@@ -183,6 +218,7 @@ run_test "Dump with verbose mode" test_dump_verbose
 run_test "Dump creates log file" test_dump_creates_log
 run_test "Dump with unique timestamps" test_dump_unique_names
 run_test "Dump without unique" test_dump_no_unique
+run_test "Dump creates SHA256 sidecar" test_dump_creates_sha256
 
 # Print summary and exit with appropriate code
 print_summary

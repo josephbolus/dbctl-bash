@@ -139,10 +139,80 @@ test_restore_local_infile() {
     return 0
 }
 
+# Test: Restore verifies integrity
+test_restore_verifies_integrity() {
+    info "Testing restore verifies backup integrity..."
+
+    local backup_file=$(cat /tmp/dbctl_test_dump_schema.txt)
+    if [[ ! -f "$backup_file" ]]; then
+        error "Backup file not found: $backup_file"
+        return 1
+    fi
+
+    # Ensure SHA256 file exists
+    local sha256_file="${backup_file}.sha256"
+    if [[ ! -f "$sha256_file" ]]; then
+        # Create it for this test
+        sha256sum "$backup_file" | cut -d' ' -f1 > "$sha256_file"
+    fi
+
+    # Drop database
+    mysql_test -e "DROP DATABASE IF EXISTS sakila" 2>/dev/null || return 1
+
+    # Restore should verify integrity and succeed
+    local output_file="/tmp/dbctl_test_restore_integrity.log"
+    bash "$DBCTL_SCRIPT" -f "$TEST_CONFIG_FILE" restore "$backup_file" > "$output_file" 2>&1 || return 1
+
+    # Check that integrity was verified
+    assert_contains "$(cat "$output_file")" "SHA256 verified" "Should verify SHA256" || return 1
+
+    # Verify database is restored
+    local db_exists=$(mysql_test \
+        -sN -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='sakila'" 2>/dev/null)
+    if [[ "$db_exists" != "1" ]]; then
+        error "Database sakila should be restored"
+        rm -f "$output_file"
+        return 1
+    fi
+
+    rm -f "$output_file"
+    return 0
+}
+
+# Test: Restore fails with corrupted backup
+test_restore_fails_corrupted_backup() {
+    info "Testing restore fails with corrupted backup..."
+
+    local backup_file=$(cat /tmp/dbctl_test_dump_schema.txt)
+    if [[ ! -f "$backup_file" ]]; then
+        error "Backup file not found: $backup_file"
+        return 1
+    fi
+
+    # Create a corrupted copy
+    local corrupt_file="/tmp/dbctl_test_corrupt.tar.gz"
+    cp "$backup_file" "$corrupt_file"
+
+    # Create SHA256 file with wrong checksum
+    echo "0000000000000000000000000000000000000000000000000000000000000000" > "${corrupt_file}.sha256"
+
+    # Restore should fail integrity check
+    if bash "$DBCTL_SCRIPT" -f "$TEST_CONFIG_FILE" restore "$corrupt_file" >/dev/null 2>&1; then
+        error "Restore should fail for corrupted backup"
+        rm -f "$corrupt_file" "${corrupt_file}.sha256"
+        return 1
+    fi
+
+    rm -f "$corrupt_file" "${corrupt_file}.sha256"
+    return 0
+}
+
 # Run all restore tests
 run_test "Basic restore" test_restore_basic
 run_test "Restore with verbose mode" test_restore_verbose
 run_test "Restore manages local_infile" test_restore_local_infile
+run_test "Restore verifies integrity" test_restore_verifies_integrity
+run_test "Restore fails with corrupted backup" test_restore_fails_corrupted_backup
 
 # Print summary and exit with appropriate code
 print_summary
