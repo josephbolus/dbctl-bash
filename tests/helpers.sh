@@ -18,7 +18,7 @@ declare -a FAILED_TESTS=()
 
 # Suite tracking
 CURRENT_SUITE_NAME=""
-SUITE_RESULTS_DIR="/tmp/dbctl_test_results"
+export SUITE_RESULTS_DIR="/tmp/dbctl_test_results"
 
 # MySQL helper using login path (avoids password warnings)
 mysql_test() {
@@ -196,6 +196,8 @@ assert_mysql_row_count() {
 set_suite_name() {
     CURRENT_SUITE_NAME="$1"
     mkdir -p "$SUITE_RESULTS_DIR"
+    # Ensure print_summary is called even if tests fail
+    trap 'print_summary' EXIT
 }
 
 # Test execution wrapper
@@ -209,17 +211,21 @@ run_test() {
     if $test_func; then
         TESTS_PASSED=$((TESTS_PASSED + 1))
         success "$test_name"
-        return 0
     else
         TESTS_FAILED=$((TESTS_FAILED + 1))
         FAILED_TESTS+=("$test_name")
         error "$test_name"
-        return 1
     fi
+
+    # Always return 0 to prevent set -e from exiting the script
+    return 0
 }
 
 # Print test summary
 print_summary() {
+    # Ensure results directory exists
+    mkdir -p "$SUITE_RESULTS_DIR" 2>/dev/null || true
+
     echo ""
     echo "========================================"
     echo "Test Summary"
@@ -252,6 +258,13 @@ EOF
         done
         echo "  ]" >> "$result_file"
         echo "}" >> "$result_file"
+
+        # Debug: confirm file was written
+        if [[ -f "$result_file" ]]; then
+            echo "[DEBUG] Test results saved to: $result_file" >&2
+        else
+            echo "[ERROR] Failed to write results to: $result_file" >&2
+        fi
     fi
 
     if [[ $TESTS_FAILED -gt 0 ]]; then
